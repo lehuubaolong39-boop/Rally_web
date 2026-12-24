@@ -1,0 +1,132 @@
+"""Giao diện web cho rally_phao.py. Đặt cùng thư mục, chạy: python rally_web.py
+Sau đó mở http://127.0.0.1:8000
+"""
+import json
+import os
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import cv2
+
+import rally_phao as bot
+
+PORT = 8000
+log, stop, busy = [], threading.Event(), threading.Lock()
+
+PAGE = """<!doctype html><html lang="vi"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bàn chỉ huy rally pháo</title>
+<style>
+:root{color-scheme:light dark;--bg:#e8ece6;--ink:#1d2a24;--go:#1f6b4a;--line:#9aa89d}
+@media(prefers-color-scheme:dark){:root{--bg:#17201c;--ink:#e3e9e4;--go:#3f9c70;--line:#4a5a50}}
+body{background:var(--bg);color:var(--ink);font:16px/1.5 system-ui;max-width:900px;margin:auto;padding:16px}
+button,select{font:inherit;padding:8px 14px;border:1px solid var(--line);border-radius:4px}
+#run{background:var(--go);color:#fff;border:0}
+canvas{width:100%;border:1px solid var(--line);margin-top:12px;cursor:crosshair;touch-action:none}
+pre{border-top:2px solid var(--line);padding-top:8px;white-space:pre-wrap}
+</style>
+<h1>Bàn chỉ huy rally pháo</h1>
+<p><button id="run">Mở rally</button> <button id="halt">Dừng</button></p>
+<h2>Cắt ảnh nút</h2>
+<p>Chọn tên nút, chụp màn hình, rồi kéo chuột quanh nút đó để lưu.</p>
+<p><select id="name"></select> <button id="shot">Chụp màn hình</button></p>
+<canvas id="c" width="16" height="9"></canvas>
+<pre id="log">Chưa có hoạt động.</pre>
+<script>
+const $=id=>document.getElementById(id),c=$('c'),g=c.getContext('2d'),img=new Image();
+let start=null;
+const post=(url,data)=>fetch(url,{method:'POST',headers:{'X-Rally':'1'},body:JSON.stringify(data||{})});
+const pos=e=>{const r=c.getBoundingClientRect();return[
+ Math.round((e.clientX-r.left)*c.width/r.width),Math.round((e.clientY-r.top)*c.height/r.height)]};
+img.onload=()=>{c.width=img.width;c.height=img.height;g.drawImage(img,0,0)};
+$('shot').onclick=()=>img.src='/screen?'+Date.now();
+c.onpointerdown=e=>{start=pos(e);c.setPointerCapture(e.pointerId)};
+c.onpointermove=e=>{if(!start)return;const p=pos(e);g.drawImage(img,0,0);
+ g.strokeStyle='#ff3b30';g.lineWidth=3;g.strokeRect(start[0],start[1],p[0]-start[0],p[1]-start[1])};
+c.onpointerup=e=>{if(!start)return;const p=pos(e);
+ post('/crop',{name:$('name').value,box:[...start,...p]});start=null};
+$('run').onclick=()=>post('/run');
+$('halt').onclick=()=>post('/stop');
+fetch('/steps').then(r=>r.json()).then(s=>s.forEach(n=>$('name').add(new Option(n))));
+setInterval(async()=>{const l=await(await fetch('/log')).json();
+ if(l.length)$('log').textContent=l.slice(-12).join('\\n')},1000);
+</script></html>"""
+
+
+def run():
+    try:
+        stop.clear()
+        bot.adb("get-state")
+        for step in bot.STEPS:
+            if stop.is_set():
+                log.append("Đã dừng.")
+                return
+            if not bot.find_and_tap(step):
+                log.append(f"Không thấy {step}. Hãy cắt lại ảnh nút này.")
+                return
+            log.append(f"Đã bấm {step}")
+        log.append("Đã mở rally.")
+    except (Exception, SystemExit) as e:
+        log.append(f"Lỗi: {e}")
+    finally:
+        busy.release()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def send(self, body, kind="application/json", code=200):
+        self.send_response(code)
+        self.send_header("Content-Type", kind)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def local(self):
+        return self.headers.get("Host") in (f"127.0.0.1:{PORT}", f"localhost:{PORT}")
+
+    def do_GET(self):
+        if not self.local():
+            return self.send(b"", code=403)
+        path = self.path.split("?")[0]
+        if path == "/":
+            self.send(PAGE.encode(), "text/html; charset=utf-8")
+        elif path == "/steps":
+            self.send(json.dumps(bot.STEPS).encode())
+        elif path == "/log":
+            self.send(json.dumps(log).encode())
+        elif path == "/screen":
+            try:
+                png = cv2.imencode(".png", bot.screenshot())[1].tobytes()
+                self.send(png, "image/png")
+            except Exception as e:
+                log.append(f"Không chụp được màn hình: {e}")
+                self.send(b"", code=500)
+        else:
+            self.send(b"", code=404)
+
+    def do_POST(self):
+        # Header riêng để trang web khác không điều khiển được tool
+        if not self.local() or self.headers.get("X-Rally") != "1":
+            return self.send(b"", code=403)
+        data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        if self.path == "/run":
+            if busy.acquire(blocking=False):
+                threading.Thread(target=run, daemon=True).start()
+        elif self.path == "/stop":
+            stop.set()
+        elif self.path == "/crop" and data.get("name") in bot.STEPS:
+            x1, y1, x2, y2 = data["box"]
+            x1, x2 = sorted((max(x1, 0), max(x2, 0)))
+            y1, y2 = sorted((max(y1, 0), max(y2, 0)))
+            if x2 - x1 > 5 and y2 - y1 > 5:
+                cv2.imwrite(f"mau/{data['name']}", bot.screenshot()[y1:y2, x1:x2])
+                log.append(f"Đã lưu {data['name']}")
+        self.send(b"{}")
+
+    def log_message(self, *args):
+        pass
+
+
+if __name__ == "__main__":
+    os.makedirs("mau", exist_ok=True)
+    bot.subprocess.run([bot.ADB, "connect", bot.DEVICE])
+    print(f"Mở http://127.0.0.1:{PORT}")
+    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
