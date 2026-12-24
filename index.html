@@ -1,71 +1,113 @@
 """Giao diện web cho rally_phao.py. Đặt cùng thư mục, chạy: python rally_web.py
-Sau đó mở http://127.0.0.1:8000
+Sau đó mở http://127.0.0.1:8000  (KHÔNG mở file này bằng trình duyệt)
 """
 import json
 import os
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cv2
+import numpy as np
 
 import rally_phao as bot
 
 PORT = 8000
-log, stop, busy = [], threading.Event(), threading.Lock()
+# Tìm pháo đài: chỉ dùng khi chạy từ 2 rally trở lên
+FIND = ["kinh_lup.png", "chon_phao_dai.png", "nut_tim.png"]
+NAMES = FIND + bot.STEPS
+log, busy = [], threading.Lock()
+stop, paused = threading.Event(), threading.Event()
 
 PAGE = """<!doctype html><html lang="vi"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Bàn chỉ huy rally pháo</title>
 <style>
-:root{color-scheme:light dark;--bg:#e8ece6;--ink:#1d2a24;--go:#1f6b4a;--line:#9aa89d}
-@media(prefers-color-scheme:dark){:root{--bg:#17201c;--ink:#e3e9e4;--go:#3f9c70;--line:#4a5a50}}
+:root{color-scheme:light dark;--bg:#e8ece6;--ink:#1d2a24;--line:#9aa89d}
+@media(prefers-color-scheme:dark){:root{--bg:#17201c;--ink:#e3e9e4;--line:#4a5a50}}
 body{background:var(--bg);color:var(--ink);font:16px/1.5 system-ui;max-width:900px;margin:auto;padding:16px}
-button,select{font:inherit;padding:8px 14px;border:1px solid var(--line);border-radius:4px}
-#run{background:var(--go);color:#fff;border:0}
-canvas{width:100%;border:1px solid var(--line);margin-top:12px;cursor:crosshair;touch-action:none}
-pre{border-top:2px solid var(--line);padding-top:8px;white-space:pre-wrap}
+button,select,input{font:inherit;padding:8px 12px;border:1px solid var(--line);border-radius:4px}
+input[type=number]{width:5em}
+#run{background:#1f6b4a;color:#fff}
+canvas{max-width:100%;border:1px solid var(--line);margin-top:12px;cursor:crosshair;touch-action:none}
+pre{border-top:2px solid var(--line);white-space:pre-wrap}
 </style>
 <h1>Bàn chỉ huy rally pháo</h1>
-<p><button id="run">Mở rally</button> <button id="halt">Dừng</button></p>
-<h2>Cắt ảnh nút</h2>
-<p>Chọn tên nút, chụp màn hình, rồi kéo chuột quanh nút đó để lưu.</p>
-<p><select id="name"></select> <button id="shot">Chụp màn hình</button></p>
-<canvas id="c" width="16" height="9"></canvas>
+<p>Số rally <input id="count" type="number" min="1" max="50" value="1">
+Nghỉ giữa 2 rally (phút) <input id="wait" type="number" min="1" value="10"></p>
+<p><button id="run">Bắt đầu</button> <button id="pause">Tạm dừng</button> <button id="halt">Dừng hẳn</button></p>
 <pre id="log">Chưa có hoạt động.</pre>
+<h2>Tải ảnh nút</h2>
+<p>Chọn tên nút, tải ảnh lên, kéo chuột quanh nút để lưu. Nếu ảnh đã cắt sẵn, bấm “Lưu cả ảnh”.</p>
+<p><select id="name"></select> <input id="file" type="file" accept="image/*"> <button id="all">Lưu cả ảnh</button></p>
+<canvas id="c" width="16" height="9"></canvas>
 <script>
 const $=id=>document.getElementById(id),c=$('c'),g=c.getContext('2d'),img=new Image();
+if(location.protocol==='file:')alert('Hãy chạy: python rally_web.py rồi mở http://127.0.0.1:8000');
 let start=null;
-const post=(url,data)=>fetch(url,{method:'POST',headers:{'X-Rally':'1'},body:JSON.stringify(data||{})});
+const post=(url,body)=>fetch(url,{method:'POST',headers:{'X-Rally':'1'},body});
 const pos=e=>{const r=c.getBoundingClientRect();return[
- Math.round((e.clientX-r.left)*c.width/r.width),Math.round((e.clientY-r.top)*c.height/r.height)]};
+ (e.clientX-r.left)*c.width/r.width,(e.clientY-r.top)*c.height/r.height]};
+const save=(x,y,w,h)=>{const o=document.createElement('canvas');o.width=w;o.height=h;
+ o.getContext('2d').drawImage(img,x,y,w,h,0,0,w,h);
+ o.toBlob(b=>post('/save?name='+$('name').value,b),'image/png')};
 img.onload=()=>{c.width=img.width;c.height=img.height;g.drawImage(img,0,0)};
-$('shot').onclick=()=>img.src='/screen?'+Date.now();
-c.onpointerdown=e=>{start=pos(e);c.setPointerCapture(e.pointerId)};
+$('file').onchange=e=>{if(e.target.files[0])img.src=URL.createObjectURL(e.target.files[0])};
+$('all').onclick=()=>{if(img.src)save(0,0,img.width,img.height)};
+c.onpointerdown=e=>{if(!img.src)return;start=pos(e);c.setPointerCapture(e.pointerId)};
 c.onpointermove=e=>{if(!start)return;const p=pos(e);g.drawImage(img,0,0);
- g.strokeStyle='#ff3b30';g.lineWidth=3;g.strokeRect(start[0],start[1],p[0]-start[0],p[1]-start[1])};
-c.onpointerup=e=>{if(!start)return;const p=pos(e);
- post('/crop',{name:$('name').value,box:[...start,...p]});start=null};
-$('run').onclick=()=>post('/run');
+ g.strokeStyle='#ff3b30';g.lineWidth=3;g.strokeRect(...start,p[0]-start[0],p[1]-start[1])};
+c.onpointerup=e=>{if(!start)return;const p=pos(e),w=Math.abs(p[0]-start[0]),h=Math.abs(p[1]-start[1]);
+ if(w>5&&h>5)save(Math.min(p[0],start[0]),Math.min(p[1],start[1]),w,h);start=null};
+$('run').onclick=()=>post('/run',JSON.stringify({count:+$('count').value,wait:+$('wait').value}));
+$('pause').onclick=()=>post('/pause');
 $('halt').onclick=()=>post('/stop');
-fetch('/steps').then(r=>r.json()).then(s=>s.forEach(n=>$('name').add(new Option(n))));
-setInterval(async()=>{const l=await(await fetch('/log')).json();
- if(l.length)$('log').textContent=l.slice(-12).join('\\n')},1000);
+fetch('/names').then(r=>r.json()).then(s=>s.forEach(n=>$('name').add(new Option(n))));
+setInterval(async()=>{const s=await(await fetch('/status')).json();
+ $('pause').textContent=s.paused?'Tiếp tục':'Tạm dừng';
+ if(s.log.length)$('log').textContent=s.log.slice(-10).join('\\n')},1000);
 </script></html>"""
 
 
-def run():
+def sleep(seconds):
+    """Chờ, không tính thời gian tạm dừng. Trả về False nếu bấm Dừng hẳn."""
+    while not stop.is_set():
+        if not paused.is_set():
+            if seconds <= 0:
+                return True
+            seconds -= 0.5
+        time.sleep(0.5)
+    return False
+
+
+def tap(name):
+    if not sleep(0):
+        return False
+    if not bot.find_and_tap(name):
+        log.append(f"Không thấy {name}, đã dừng.")
+        return False
+    log.append(f"Đã bấm {name}")
+    return True
+
+
+def run(count, wait):
     try:
-        stop.clear()
         bot.adb("get-state")
-        for step in bot.STEPS:
-            if stop.is_set():
-                log.append("Đã dừng.")
+        for i in range(1, count + 1):
+            log.append(f"Rally {i}/{count}")
+            if count > 1:
+                if not all(tap(n) for n in FIND):
+                    return
+                time.sleep(2)  # chờ bản đồ di chuyển tới pháo đài
+                h, w = bot.screenshot().shape[:2]
+                bot.adb("shell", "input", "tap", str(w // 2), str(h // 2))
+                time.sleep(1)
+            if not all(tap(n) for n in bot.STEPS):
                 return
-            if not bot.find_and_tap(step):
-                log.append(f"Không thấy {step}. Hãy cắt lại ảnh nút này.")
+            log.append(f"Đã mở {i}/{count} rally.")
+            if i < count and not sleep(wait * 60):
                 return
-            log.append(f"Đã bấm {step}")
-        log.append("Đã mở rally.")
+        log.append("Hoàn tất.")
     except (Exception, SystemExit) as e:
         log.append(f"Lỗi: {e}")
     finally:
@@ -73,7 +115,7 @@ def run():
 
 
 class Handler(BaseHTTPRequestHandler):
-    def send(self, body, kind="application/json", code=200):
+    def send(self, body=b"{}", kind="application/json", code=200):
         self.send_response(code)
         self.send_header("Content-Type", kind)
         self.end_headers()
@@ -84,42 +126,39 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if not self.local():
-            return self.send(b"", code=403)
-        path = self.path.split("?")[0]
-        if path == "/":
+            return self.send(code=403)
+        if self.path == "/":
             self.send(PAGE.encode(), "text/html; charset=utf-8")
-        elif path == "/steps":
-            self.send(json.dumps(bot.STEPS).encode())
-        elif path == "/log":
-            self.send(json.dumps(log).encode())
-        elif path == "/screen":
-            try:
-                png = cv2.imencode(".png", bot.screenshot())[1].tobytes()
-                self.send(png, "image/png")
-            except Exception as e:
-                log.append(f"Không chụp được màn hình: {e}")
-                self.send(b"", code=500)
+        elif self.path == "/names":
+            self.send(json.dumps(NAMES).encode())
+        elif self.path == "/status":
+            self.send(json.dumps({"log": log, "paused": paused.is_set()}).encode())
         else:
-            self.send(b"", code=404)
+            self.send(code=404)
 
     def do_POST(self):
-        # Header riêng để trang web khác không điều khiển được tool
         if not self.local() or self.headers.get("X-Rally") != "1":
-            return self.send(b"", code=403)
-        data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            return self.send(code=403)
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         if self.path == "/run":
+            data = json.loads(body)
             if busy.acquire(blocking=False):
-                threading.Thread(target=run, daemon=True).start()
+                stop.clear()
+                paused.clear()
+                count = min(max(int(data["count"]), 1), 50)
+                wait = max(float(data["wait"]), 1)
+                threading.Thread(target=run, args=(count, wait), daemon=True).start()
+        elif self.path == "/pause":
+            paused.clear() if paused.is_set() else paused.set()
         elif self.path == "/stop":
             stop.set()
-        elif self.path == "/crop" and data.get("name") in bot.STEPS:
-            x1, y1, x2, y2 = data["box"]
-            x1, x2 = sorted((max(x1, 0), max(x2, 0)))
-            y1, y2 = sorted((max(y1, 0), max(y2, 0)))
-            if x2 - x1 > 5 and y2 - y1 > 5:
-                cv2.imwrite(f"mau/{data['name']}", bot.screenshot()[y1:y2, x1:x2])
-                log.append(f"Đã lưu {data['name']}")
-        self.send(b"{}")
+        elif self.path.startswith("/save?name="):
+            name = self.path.split("=", 1)[1]
+            image = cv2.imdecode(np.frombuffer(body, np.uint8), cv2.IMREAD_COLOR)
+            if name in NAMES and image is not None:
+                cv2.imwrite(f"mau/{name}", image)
+                log.append(f"Đã lưu {name}")
+        self.send()
 
     def log_message(self, *args):
         pass
